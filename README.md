@@ -29,14 +29,15 @@ while the agent works, and 🟢 / ⚪️ stay still.
 Multiple sessions? The light shows the most urgent one: a session that needs
 you, then one that just finished, then one that is working, so a busy tab
 can't hide a tab that is done. On macOS a count beside the dot says how many
-sessions share that state, and the menu lists every session:
+sessions share that state, and the menu lists every session with its agent,
+Claude or Codex:
 
 ```
 2 sessions need your input  (4 sessions)
-🔴  bookslot-3f — permission prompt
-🔴  komshi-a1 — input needed
-🟢  watchcrop-07 — finished 2m ago
-🟠  portfolio-e7 — working
+🔴  bookslot-3f · Claude — permission prompt
+🔴  komshi-a1 · Claude — input needed
+🟢  watchcrop-07 · Claude — finished 2m ago
+🟠  portfolio · Codex — working
 ```
 
 Click a session to jump to its tab ([below](#jumping-to-a-session)); that
@@ -165,7 +166,7 @@ the ssh connection.
    ssh session.
 
 The remote machine's sessions join the menu within a second of each change,
-tagged with its name, for example `🔴  api · devbox — needs your input`. The
+tagged with its name, for example `🔴  api · Claude · devbox — needs your input`. The
 name is the machine's hostname up to the first dot; to show another, put it in
 `~/.claude/semaphore/.name` on that machine (`echo devbox >
 ~/.claude/semaphore/.name`). When the connection drops, or either machine

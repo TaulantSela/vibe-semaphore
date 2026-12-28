@@ -211,7 +211,7 @@ func buildSessions(hooks map[string]hookFile, live map[string]regEntry, regDead 
 
 	for id, r := range live {
 		h, hasHook := hooks[id]
-		s := session{id: id, name: displayName(r.Name, r.Cwd, h.cwd, id), pid: r.PID, host: r.Entrypoint}
+		s := session{id: id, name: rowName(displayName(r.Name, r.Cwd, h.cwd, id), "", ""), pid: r.PID, host: r.Entrypoint}
 		updated := time.UnixMilli(r.StatusUpdatedAt)
 		switch r.Status {
 		case "waiting":
@@ -426,12 +426,13 @@ func displayName(regName, regCwd, hookCwd, id string) string {
 	return id
 }
 
-// rowName is a session's name in the menu: its project, then "Codex" for a
-// Codex session, then the machine it runs on when that is not this one.
+// rowName is a session's name in the menu: its project (or the session's
+// name), then its agent, "Claude" or "Codex", then the machine it runs on when
+// that is not this one.
 func rowName(project, agent, machine string) string {
-	name := project
+	name := project + " · Claude"
 	if agent == agentCodex {
-		name += " · Codex"
+		name = project + " · Codex"
 	}
 	if machine != "" {
 		name += " · " + machine

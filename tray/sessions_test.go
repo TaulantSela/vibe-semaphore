@@ -88,7 +88,7 @@ func TestRegistryWaitingIsRedWithReason(t *testing.T) {
 	if got, _ := aggregate(ss); got != stRed {
 		t.Fatalf("aggregate = %s, want red", got)
 	}
-	if line := sessionLine(ss[0], now); line != "🔴  s — permission prompt" {
+	if line := sessionLine(ss[0], now); line != "🔴  s · Claude — permission prompt" {
 		t.Errorf("line = %q", line)
 	}
 }
@@ -179,10 +179,10 @@ func TestNamesAreDisambiguated(t *testing.T) {
 	for _, s := range ss {
 		names[s.id] = s.name
 	}
-	if names["aaaa1111"] != "bookslot (aaaa)" || names["bbbb2222"] != "bookslot (bbbb)" {
+	if names["aaaa1111"] != "bookslot · Claude (aaaa)" || names["bbbb2222"] != "bookslot · Claude (bbbb)" {
 		t.Errorf("duplicate names not disambiguated: %v", names)
 	}
-	if names["cccc3333"] != "komshi" {
+	if names["cccc3333"] != "komshi · Claude" {
 		t.Errorf("windows cwd name = %q", names["cccc3333"])
 	}
 }
@@ -244,9 +244,32 @@ func TestCodexSessionsAreMarked(t *testing.T) {
 		}
 	}
 	// A Codex thread and a Claude session in one folder are told apart by
-	// the marker, not by short ids.
-	if names["c1"] != "bookslot · Codex" || names["c2"] != "bookslot" || names["c3"] != "komshi" {
+	// their agent, not by short ids.
+	if names["c1"] != "bookslot · Codex" || names["c2"] != "bookslot · Claude" || names["c3"] != "komshi · Claude" {
 		t.Errorf("names = %v", names)
+	}
+}
+
+func TestRowNameNamesTheAgent(t *testing.T) {
+	for _, c := range []struct{ project, agent, machine, want string }{
+		{"bookslot", "", "", "bookslot · Claude"},
+		{"Fix the login form", "", "", "Fix the login form · Claude"},
+		{"bookslot", agentCodex, "", "bookslot · Codex"},
+		{"app", "", "devbox", "app · Claude · devbox"},
+		{"app", agentCodex, "devbox", "app · Codex · devbox"},
+	} {
+		if got := rowName(c.project, c.agent, c.machine); got != c.want {
+			t.Errorf("rowName(%q, %q, %q) = %q, want %q", c.project, c.agent, c.machine, got, c.want)
+		}
+	}
+}
+
+func TestRegistrySessionNamesTheAgent(t *testing.T) {
+	ss, _ := buildSessions(nil,
+		map[string]regEntry{"r": {PID: 1, SessionID: "r", Name: "Fix the login form", Status: "busy", StatusUpdatedAt: ms(now)}},
+		nil, nil, func(int) bool { return true }, nil, now)
+	if len(ss) != 1 || ss[0].name != "Fix the login form · Claude" {
+		t.Errorf("sessions = %+v", ss)
 	}
 }
 
