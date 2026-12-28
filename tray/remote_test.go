@@ -156,8 +156,8 @@ func TestRemoteSessionsAreTaggedAndAgedByTheirOwnClock(t *testing.T) {
 func TestRemoteLabelDefaultsToShortHostname(t *testing.T) {
 	st := newRemoteStore()
 	put(st, "semaphore 1\nhost box.example.com\nsession a\nstate idle\ncwd /srv/app\n", now)
-	if ss := remoteSessions(st.live(now), now); ss[0].name != "app · box" {
-		t.Errorf("name = %q, want app · box", ss[0].name)
+	if ss := remoteSessions(st.live(now), now); ss[0].name != "app · Claude · box" {
+		t.Errorf("name = %q, want app · Claude · box", ss[0].name)
 	}
 }
 
