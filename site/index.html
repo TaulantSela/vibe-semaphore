@@ -223,10 +223,10 @@
     <div class="states">
       <div class="state red"><div class="bulb"></div><h3>Red</h3><p>An agent is waiting for your input — a permission prompt or question is open.</p></div>
       <div class="state orange"><div class="bulb"></div><h3>Orange</h3><p>An agent is working on your task.</p></div>
-      <div class="state green"><div class="bulb"></div><h3>Green</h3><p>Task finished — come back and collect your work. Stays green for 10 minutes.</p></div>
+      <div class="state green"><div class="bulb"></div><h3>Green</h3><p>Task finished — come back and collect your work. Clears once you've looked at it, or after 10 minutes.</p></div>
       <div class="state white"><div class="bulb"></div><h3>White</h3><p>Nothing running, or no sessions open.</p></div>
     </div>
-    <p class="note">Running several sessions? The most urgent one wins: a session that needs you, then one that just finished, then one that's working — so a busy tab can't hide a tab that's done. A count beside the dot says how many, and the menu lists every session.</p>
+    <p class="note">Running several sessions? The most urgent one wins: a session that needs you, then one that just finished, then one that's working — so a busy tab can't hide a tab that's done. A count beside the dot says how many, and the menu lists every session with its agent; click one to bring it to the front.</p>
   </div>
 </section>
 
@@ -272,7 +272,7 @@
   <div class="wrap">
     <div class="sec-head">
       <div class="kicker">How it works</div>
-      <h2>Two small parts. No network.</h2>
+      <h2>Two small parts. No telemetry.</h2>
       <p>Hooks record state, a tiny tray app reads it. That's the whole thing.</p>
     </div>
     <div class="steps">
@@ -284,10 +284,10 @@
       <div class="step">
         <div class="n">02 — Tray app</div>
         <h3>A single Go binary</h3>
-        <p>A static ~5&nbsp;MB binary watches those files and updates the light within milliseconds. The menu lists every session with its state. Sessions whose process has exited are dropped, so a closed tab or a crash can't wedge the light.</p>
+        <p>A static binary, under 10&nbsp;MB, watches those files and updates the light within milliseconds. The menu lists every session with its agent and state, including sessions on machines you reach over SSH. Sessions whose process has exited are dropped, so a closed tab or a crash can't wedge the light.</p>
       </div>
     </div>
-    <p class="privacy"><b>No telemetry, no network.</b> It reads local files, and nothing else.</p>
+    <p class="privacy"><b>No telemetry, no account.</b> The tray reads local files and listens only on 127.0.0.1, for your SSH machines. It never connects anywhere itself; the plugin checks GitHub for a new release once a day.</p>
   </div>
 </section>
 
@@ -296,7 +296,7 @@
     <div class="sec-head">
       <div class="kicker">Install</div>
       <h2>Two commands, in Claude Code or Codex</h2>
-      <p>Start a new session afterwards and the light appears in your tray within seconds. First run downloads the tray app for your platform (~5&nbsp;MB) and registers it to start at login.</p>
+      <p>Start a new session afterwards and the light appears in your tray within seconds. First run downloads the tray app for your platform (under 10&nbsp;MB) and registers it to start at login.</p>
     </div>
     <div class="install">
       <div class="install-head">

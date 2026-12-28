@@ -64,8 +64,8 @@ the plugin from it. Claude Code before 2.1.275 needs two commands instead:
 
 Start a new Claude Code session and the traffic light appears in your tray
 within a few seconds. On first run the plugin downloads the tray app for your
-platform (~5 MB) from this repo's GitHub Releases and registers it to start
-at login. It runs only a build whose SHA-256 matches the one pinned in the
+platform (under 10 MB) from this repo's GitHub Releases and registers it to
+start at login. It runs only a build whose SHA-256 matches the one pinned in the
 plugin's [`SHA256SUMS`](plugin/SHA256SUMS); anything else is deleted unrun.
 The builds come from this repo's source, compiled by
 [GitHub Actions](.github/workflows/release.yml).
