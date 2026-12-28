@@ -208,6 +208,13 @@ echo "updates"
 VER=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' plugin/.claude-plugin/plugin.json)
 version() { cat "$LOCK/version" 2>/dev/null; }
 forwarders() { pgrep -f "/forward\.sh" | wc -l | tr -d ' '; }
+# one_forwarder: unless exactly one forwarder runs, list them, so that a
+# failed replacement shows what was left.
+one_forwarder() {
+  [ "$(forwarders)" = 1 ] && return
+  echo "    forwarders running (lock holder: $(forwarder), version: $(version)):"
+  pgrep -af "/forward\.sh" | sed 's/^/      /'
+}
 # detach COMMAND...: run it on its own in the background, as hooks start
 # forwarders, so that it is not this script's child when it exits.
 detach() { ( "$@" </dev/null >/dev/null 2>&1 & ); }
@@ -238,8 +245,11 @@ cx PreToolUse Read &
 A=$!
 cx PostToolUse Read &
 wait "$A" "$!"
+# retire() gives the old forwarder up to 6 s (TERM, then KILL at 5 s), so
+# these wait longer than that, as the stuck forwarder's test below does.
 eventually "two hooks at once replace it with one forwarder of $VER" \
-  '! alive "$OLD" && alive "$(forwarder)" && [ "$(version)" = "$VER" ] && [ "$(forwarders)" = 1 ]'
+  '! alive "$OLD" && alive "$(forwarder)" && [ "$(version)" = "$VER" ] && [ "$(forwarders)" = 1 ]' 90
+one_forwarder
 cx Stop;                                                        expect_sent green  "which reports"
 
 # Another copy of the plugin, at a version whose numbers sort differently
@@ -251,7 +261,8 @@ printf '{\n  "name": "semaphore",\n  "version": "0.10.0"\n}\n' > "$W/copy/.claud
 by_hand "$COPY/forward.sh" 0.9.12
 SCRIPT=$COPY/state.sh cx PreToolUse Read
 eventually "a hook of 0.10.0 replaces a forwarder of 0.9.12" \
-  '! alive "$FPID" && alive "$(forwarder)" && [ "$(version)" = 0.10.0 ] && [ "$(forwarders)" = 1 ]'
+  '! alive "$FPID" && alive "$(forwarder)" && [ "$(version)" = 0.10.0 ] && [ "$(forwarders)" = 1 ]' 90
+one_forwarder
 by_hand "$COPY/forward.sh" 0.10.1
 SCRIPT=$COPY/state.sh cx PreToolUse Read
 cx PostToolUse Read
@@ -311,11 +322,18 @@ if "--" in args:
 env = {k: v for k, v in os.environ.items()
        if k not in ("TERM_PROGRAM", "VSCODE_IPC_HOOK_CLI", "VSCODE_GIT_IPC_HANDLE", "TMUX", "TMUX_PANE")}
 env.update(a.split("=", 1) for a in args)
+# Until it execs, the child still has this script's environment: hand out
+# its pid only once the exec has closed the pipe's close-on-exec write end.
+r, w = os.pipe()
 pid, fd = os.forkpty() if mode == "pty" else (os.fork(), None)
 if pid == 0:
+    os.close(r)
     if fd is None:
         os.setsid()
     os.execvpe(cmd[0], cmd, env)
+os.close(w)
+os.read(r, 1)
+os.close(r)
 with open(pidfile + ".tmp", "w") as f:
     f.write(str(pid))
 os.rename(pidfile + ".tmp", pidfile)
@@ -376,8 +394,10 @@ EOF
   spawn bare bare $VS VSCODE_GIT_IPC_HANDLE="$W/git.sock";     session 019f-bare "$PID"
 
   # The forwarder reads the editor's logs under HOME as it was when it started.
-  kill "$(forwarder)" 2>/dev/null
-  eventually "the forwarder from before stops" '[ ! -e "$LOCK" ]'
+  # Stop every forwarder, not only the lock's: a stray one would keep sending
+  # reports without those logs, and the latest report could be its.
+  pkill -f "/forward\.sh" 2>/dev/null
+  eventually "the forwarders from before stop" '[ ! -e "$LOCK" ] && [ "$(forwarders)" = 0 ]'
   HOME=$W/home cx UserPromptSubmit
   eventually "the report lists the windows whose extension host runs" 'latest | grep -qx "windows fd88b6e6"'
   check "a session that an extension host runs shows in that window's panel" \
