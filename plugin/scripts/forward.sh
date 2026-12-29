@@ -60,6 +60,33 @@ log() {
   printf '%s forward  %s\n' "$(date +%H:%M:%S)" "$*" >> "$SEMAPHORE_LOG"
 }
 
+# Two hooks can notice the same dead owner. Work inside the directory we
+# inspect so a late contender cannot claim a newer lock at the same path.
+# Only the process that renames the dead pid may remove the directory. The
+# rename also refreshes its mtime, protecting the gap before removal.
+clear_stale_lock() (
+  local dir=$LOCK pid= had_pid=0
+  case $dir in /*) ;; *) dir=$PWD/$dir ;; esac
+  cd -P -- "$dir" 2>/dev/null || exit 0 # already gone: retry mkdir
+  if [ -f pid ]; then
+    had_pid=1
+    { read -r pid < pid; } 2>/dev/null
+  fi
+  if [ -n "$pid" ]; then
+    kill -0 "$pid" 2>/dev/null && exit 1
+  elif [ -z "$(find . -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+    exit 1
+  fi
+  if [ "$had_pid" = 1 ]; then
+    mv pid ".expired.$$" 2>/dev/null || exit 1
+  else
+    # Abandoned before writing pid, or interrupted during cleanup.
+    # Noclobber lets exactly one contender claim the missing file.
+    (set -C; printf '%s\n' "$$" > pid) 2>/dev/null || exit 1
+  fi
+  rm -rf "$dir"
+)
+
 # One forwarder per machine. A lock whose process is gone is taken over; one
 # without a pid yet belongs to a forwarder that is just starting, unless it is
 # over a minute old. The older forwarder named by REPLACE is stopped first,
@@ -76,10 +103,8 @@ take_lock() {
       REPLACE=
       retire "$holder"
       continue
-    elif [ -z "$holder" ] && [ -z "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-      return 1
     fi
-    rm -rf "$LOCK"
+    clear_stale_lock || return 1
   done
   # The version first: state.sh reads it once the pid is there.
   [ -z "$VERSION" ] || printf '%s\n' "$VERSION" > "$LOCK/version"
