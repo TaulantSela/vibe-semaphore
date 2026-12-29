@@ -128,7 +128,7 @@ cx() {
   local event=$1 hint=$2 tool=${3:-} extra=${4:-} j
   j="{\"session_id\":\"$S\""
   case $event in SessionStart|SessionEnd) ;; *) j="$j,\"turn_id\":\"turn-1\"" ;; esac
-  j="$j,\"transcript_path\":\"/h/.codex/sessions/rollout-$S.jsonl\",\"cwd\":\"/h/watchcrop\",\"hook_event_name\":\"$event\""
+  j="$j,\"transcript_path\":\"${ROLLOUT:-/h/.codex/sessions/rollout-$S.jsonl}\",\"cwd\":\"/h/watchcrop\",\"hook_event_name\":\"$event\""
   [ "$event" = SessionEnd ] || j="$j,\"model\":\"gpt-6.3-astra\",\"permission_mode\":\"default\""
   [ -n "$tool" ] && j="$j,\"tool_name\":\"$tool\""
   [ -n "$extra" ] && j="$j,$extra"
@@ -153,6 +153,44 @@ cx PermissionRequest permreq Bash "$CMD";             expect red    "approval di
 cx PostToolUse post Bash "$CMD,\"tool_response\":\"\",\"tool_use_id\":\"call_1\""
                                                       expect orange "approved: the command ran"
 cx Stop done;                                         expect green  "turn finished"
+echo "codex automatic review"
+ROLLOUT="$SEMAPHORE_STATE_DIR/rollout $S.jsonl"
+for reviewer in auto_review guardian_subagent; do
+  printf '%s\n' '{"timestamp":"2026-12-28T10:00:00Z","type":"turn_context","payload":{"turn_id":"turn-1","root_turn_id":"turn-1","cwd":"/p","approval_policy":"on-request","approvals_reviewer":"'$reviewer'"}}' > "$ROLLOUT"
+  cx UserPromptSubmit working
+  cx PreToolUse pre Bash "$CMD"
+  cx PermissionRequest permreq Bash "$CMD";           expect orange "$reviewer reviews the command, no dialog"
+  [ ! -s "$SEMAPHORE_STATE_DIR/$S.pending" ] || { echo "  FAIL  phantom dialog in ledger"; FAILS=$((FAILS+1)); }
+  [ "$(cat "$SEMAPHORE_STATE_DIR/$S.review" 2>/dev/null)" = turn-1 ] ||
+    { echo "  FAIL  automatic review cache should only contain the turn id"; FAILS=$((FAILS+1)); }
+  cx PreToolUse pre request_user_input "$Q";           expect red    "a question still needs the user"
+  cx PermissionRequest permreq Bash "$CMD";           expect red    "automatic review leaves a real question alone"
+  cx PostToolUse post request_user_input "$Q";         expect orange "answer clears the only dialog"
+  cx Stop done;                                       expect green  "no sticky red after auto-review"
+  [ ! -e "$SEMAPHORE_STATE_DIR/$S.review" ] || { echo "  FAIL  review cache survived Stop"; FAILS=$((FAILS+1)); }
+done
+python3 -c 'print("x" * 600000)' >> "$ROLLOUT"
+cx UserPromptSubmit working
+cx PermissionRequest permreq Bash "$CMD";             expect orange "long turn finds its earlier settings"
+cx Interrupt interrupt
+echo '{"type":"turn_context","payload":{"turn_id":"turn-1","approvals_reviewer":"user"}}' >> "$ROLLOUT"
+cx UserPromptSubmit working
+cx PermissionRequest permreq Bash "$CMD";             expect red    "updated manual settings win"
+cx Interrupt interrupt
+printf '%s\n' \
+  '{"type":"turn_context","payload":{"turn_id":"old","approvals_reviewer":"auto_review"}}' \
+  '{"type":"turn_context","payload":{"turn_id":"turn-1","approvals_reviewer":"user"}}' \
+  '{"type":"response_item","payload":{"turn_id":"turn-1","approvals_reviewer":"auto_review"}}' \
+  '{"type":"turn_context","payload":{"turn_id":"turn-10","approvals_reviewer":"auto_review"}}' > "$ROLLOUT"
+cx UserPromptSubmit working
+cx PermissionRequest permreq Bash "$CMD";             expect red    "only the requesting turn's reviewer counts"
+cx Interrupt interrupt
+printf '%s\n' '{"type":"turn_context","payload":{"turn_id":"turn-1","approvals_reviewer":"unknown"}}' > "$ROLLOUT"
+cx UserPromptSubmit working
+cx PermissionRequest permreq Bash "$CMD";             expect red    "unknown reviewer keeps the approval visible"
+cx Interrupt interrupt
+rm -f "$ROLLOUT"
+unset ROLLOUT
 cx UserPromptSubmit working; cx PreToolUse pre Bash "$CMD"; cx PermissionRequest permreq Bash "$CMD"
 cx Interrupt interrupt;                               expect idle   "declined with Esc"
 [ ! -e "$SEMAPHORE_STATE_DIR/$S.pending" ] && echo "  ok    no dialog left open" ||
@@ -163,10 +201,51 @@ cx UserPromptSubmit working
 cx PreToolUse pre request_user_input_async "$Q"
 cx PostToolUse post request_user_input_async "$Q,\"tool_response\":\"\""
                                                       expect orange "plan-mode question posted"
+cx SessionStart start "" '"source":"compact"'
+test -f "$SEMAPHORE_STATE_DIR/$S.asked" || { echo "  FAIL  compaction lost the open question"; FAILS=$((FAILS + 1)); }
 cx Stop done "" '"stop_hook_active":false,"last_assistant_message":"I will wait for your choice."'
                                                       expect red    "turn ended waiting for the answer"
 cx UserPromptSubmit working "" '"prompt":"Green"';    expect orange "answer submitted"
 cx Stop done;                                         expect green  "the next turn ends green again"
+ROLLOUT="$SEMAPHORE_STATE_DIR/editor chat.jsonl"
+for mode in default plan; do
+  printf '%s\n' \
+    '{"timestamp":"2026-12-28T21:00:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","collaboration_mode_kind":"'$mode'"}}' \
+    '{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"abc"}}' \
+    '{"type":"event_msg","payload":{"type":"agent_message","message":"Please choose","phase":"final_answer","delivery":"async","questions":[{}]}}' \
+    '{"type":"event_msg","payload":{"type":"agent_message","message":"Progress","phase":"final_answer","delivery":"async"}}' > "$ROLLOUT"
+  cx UserPromptSubmit working
+  cx PreToolUse pre request_user_input_async "$Q"
+  cx Stop done;                                       expect red "$mode: an async update leaves the question open"
+  echo '{"type":"event_msg","payload":{"type":"agent_message","message":"Finished","phase":"final_answer"}}' >> "$ROLLOUT"
+  cx UserPromptSubmit working
+  cx PreToolUse pre request_user_input_async "$Q"
+  cx Stop done
+  if [ "$mode" = default ]; then
+    expect green "ordinary editor final supersedes earlier question"
+  else
+    expect red "a plan-mode question can still wait at Stop"
+  fi
+  echo '{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"def"}}' >> "$ROLLOUT"
+  cx UserPromptSubmit working
+  cx PreToolUse pre request_user_input_async "$Q"
+  cx Stop done;                                       expect red "$mode: question posted after a final stays open"
+  echo '{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"AgentMessage","content":[{"text":"Choose"}],"phase":"final_answer","delivery":"async","questions":[{}]}}}' >> "$ROLLOUT"
+  cx UserPromptSubmit working
+  cx PreToolUse pre request_user_input_async "$Q"
+  cx Stop done;                                       expect red "$mode: completed card stays open"
+  echo '{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"AgentMessage","content":[{"text":"Done"}],"phase":"final_answer"}}}' >> "$ROLLOUT"
+  cx UserPromptSubmit working
+  cx PreToolUse pre request_user_input_async "$Q"
+  cx Stop done
+  if [ "$mode" = default ]; then
+    expect green "regular completed thread item closes the earlier card"
+  else
+    expect red "a plan can still wait after a completed thread item"
+  fi
+done
+rm -f "$ROLLOUT"
+unset ROLLOUT
 cx UserPromptSubmit working
 cx PreToolUse pre request_user_input "$Q";            expect red    "blocking question"
 cx PostToolUse post request_user_input "$Q,\"tool_response\":\"Green\""
@@ -192,6 +271,38 @@ if [ -n "$got" ] && [ "$got" = "$(cat "$FAKE/pid")" ]; then
 else
   echo "  FAIL  pid=$got, want $(cat "$FAKE/pid")"; FAILS=$((FAILS + 1))
 fi
+# Keep one fake server alive while the user resumes the thread and submits
+# a prompt from a different window. A delayed Stop or SessionEnd can still
+# arrive from the first server.
+SCRIPT="$SCRIPT" SESSION="$S" FAKE="$FAKE" "$FAKE/codex" -c '
+  send() {
+    printf "{\"session_id\":\"%s\",\"cwd\":\"/h/new\",\"hook_event_name\":\"%s\"}" "$SESSION" "$1" |
+      bash "$SCRIPT" _ codex
+  }
+  send SessionStart
+  echo $$ > "$FAKE/old"
+  while [ ! -e "$FAKE/ready" ]; do sleep 0.05; done
+  send PermissionRequest
+  if [ "$(cat "$SEMAPHORE_STATE_DIR/$SESSION")" = red ]; then touch "$FAKE/phantom"; fi
+  send Stop
+  send SessionEnd
+  :
+' &
+OLD=$!
+for _ in {1..100}; do [ -s "$FAKE/old" ] && break; sleep 0.05; done
+grep -qx "pid=$OLD" "$SEMAPHORE_STATE_DIR/$S.meta" && echo "  ok    resume refreshes the server" ||
+  { echo "  FAIL  resume kept the original server"; FAILS=$((FAILS + 1)); }
+"$FAKE/codex" -c 'printf %s "$1" | bash "$2" working codex; echo $$ > "$3"' _ \
+  "{\"session_id\":\"$S\",\"cwd\":\"/h/moved\",\"hook_event_name\":\"UserPromptSubmit\"}" \
+  "$SCRIPT" "$FAKE/new"
+touch "$FAKE/ready"
+wait "$OLD"
+[ ! -f "$FAKE/phantom" ] && echo "  ok    previous window cannot turn the new thread red" ||
+  { echo "  FAIL  previous window overwrote the new thread"; FAILS=$((FAILS + 1)); }
+expect orange "old window closing cannot erase the new turn"
+grep -qx "pid=$(cat "$FAKE/new")" "$SEMAPHORE_STATE_DIR/$S.meta" &&
+  grep -qx 'cwd=/h/moved' "$SEMAPHORE_STATE_DIR/$S.meta" && echo "  ok    new window owns the thread" ||
+  { echo "  FAIL  wrong owner after switching windows"; FAILS=$((FAILS + 1)); }
 rm -rf "$FAKE" "$SEMAPHORE_STATE_DIR/$S" "$SEMAPHORE_STATE_DIR/$S.meta"
 
 echo "codex chats run by the background app server"

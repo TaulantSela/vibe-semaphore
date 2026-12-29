@@ -16,8 +16,8 @@
 #                         without SessionEnd
 #   <session_id>.pending  open permission dialogs, one "<agent_id> <tool>" per
 #                         line ("main" for the main conversation)
-#   <session_id>.asked    Codex asked a question this turn; your next prompt
-#                         answers it
+#   <session_id>.asked    Codex posted an asynchronous question this turn
+#   <session_id>.review   the Codex turn whose approvals are automatic
 #   .forward/             on a machine without a screen: forward.sh, which
 #                         sends these files to the tray on the computer you
 #                         connect from over ssh
@@ -53,12 +53,14 @@ INPUT=$(cat 2>/dev/null)
 # small however large the tool output is. Keys inside JSON string values are
 # escaped (\"key\") and never match.
 HEAD=${INPUT%%\"tool_input\"*}
-SESSION= EVENT= TOOL= MODE= NTYPE= AGENT= SRC= CWD= MSG=
+SESSION= EVENT= TOOL= MODE= NTYPE= AGENT= SRC= CWD= MSG= TURN= TRANSCRIPT=
 while IFS= read -r kv; do
   k=${kv#\"}; k=${k%%\"*}
   v=${kv#*:}; v=${v#*\"}; v=${v%\"}
   case $k in
     session_id)        [ -n "$SESSION" ] || SESSION=$v ;;
+    turn_id)           [ -n "$TURN" ]    || TURN=$v ;;
+    transcript_path)   [ -n "$TRANSCRIPT" ] || TRANSCRIPT=$v ;;
     hook_event_name)   [ -n "$EVENT" ]   || EVENT=$v ;;
     tool_name)         [ -n "$TOOL" ]    || TOOL=$v ;;
     permission_mode)   [ -n "$MODE" ]    || MODE=$v ;;
@@ -69,7 +71,7 @@ while IFS= read -r kv; do
     message)           [ -n "$MSG" ]     || MSG=$v ;;
   esac
 done <<EOF
-$(printf '%s' "$HEAD" | grep -oE '"(session_id|hook_event_name|tool_name|permission_mode|notification_type|agent_id|source|cwd|message)"[[:space:]]*:[[:space:]]*"[^"]*"')
+$(printf '%s' "$HEAD" | grep -oE '"(session_id|turn_id|transcript_path|hook_event_name|tool_name|permission_mode|notification_type|agent_id|source|cwd|message)"[[:space:]]*:[[:space:]]*"[^"]*"')
 EOF
 
 # Nothing to attribute the event to. (Older versions wrote these to a shared
@@ -80,6 +82,7 @@ FILE="$STATE_DIR/$SESSION"
 PEND="$FILE.pending"
 META="$FILE.meta"
 ASKED="$FILE.asked"
+REVIEW="$FILE.review"
 # Subagents report their own agent_id; the main conversation has none.
 AG=${AGENT:-main}
 CUR=
@@ -155,6 +158,63 @@ LSOF
   if [ "$n" = 1 ]; then echo "$found"; else echo "$daemon"; fi
 }
 
+# Codex runs PermissionRequest BEFORE it chooses between the user and the
+# automatic reviewer. Both have permission_mode=default. Use the resolved
+# reviewer recorded for this turn, since it can override the config file.
+# Only read turn_context metadata, never a reviewer's name in tool output,
+# another turn or a prompt. Missing or unfamiliar metadata keeps red.
+turn_reviewer() {
+  grep -F '"type":"turn_context"' |
+    awk -v turn="$TURN" '
+      /^\{("timestamp":"[^"]+",)?"type":"turn_context","payload":\{"turn_id":"/ {
+        if (!index($0, "\"payload\":{\"turn_id\":\"" turn "\"")) next
+        reviewer = ($0 ~ /"approvals_reviewer":"(auto_review|guardian_subagent)"/) ? "auto" : "manual"
+      }
+      END { print reviewer }'
+}
+
+codex_auto_review() {
+  [ "$KIND" = codex ] && [ -n "$TURN" ] || return 1
+  case "$TOOL" in request_user_input|AskUserQuestion) return 1 ;; esac
+  local cached= reviewer=
+  { read -r cached < "$REVIEW"; } 2>/dev/null
+  [ "$cached" != "$TURN" ] || return 0
+  [ -f "$TRANSCRIPT" ] || return 1
+  # Most approvals are near the start of a turn. For a long turn, look
+  # further back once and remember just its id until the turn ends.
+  reviewer=$(tail -c 524288 "$TRANSCRIPT" 2>/dev/null | turn_reviewer)
+  [ -n "$reviewer" ] || reviewer=$(turn_reviewer 2>/dev/null < "$TRANSCRIPT")
+  [ "$reviewer" = auto ] || return 1
+  put "$REVIEW" "$TURN"
+  return 0
+}
+
+# A default-mode chat can keep working after posting a question. A normal
+# final answer supersedes that earlier card. The card itself also has phase
+# final_answer, but carries delivery and questions. Plan mode can keep waiting
+# after Stop. If any of the necessary records are missing, keep red.
+codex_final_after_question() {
+  [ "$KIND" = codex ] && [ -n "$TURN" ] && [ -f "$TRANSCRIPT" ] || return 1
+  tail -c 33554432 "$TRANSCRIPT" 2>/dev/null |
+    grep -E '^\{("timestamp":"[^"]+",)?"type":"(event_msg|response_item)","payload":\{"type":"(task_started|agent_message|item_completed|function_call)"' |
+    awk -v turn="$TURN" '
+      /"type":"event_msg","payload":\{"type":"task_started"/ {
+        current = index($0, "\"turn_id\":\"" turn "\"") && /"collaboration_mode_kind":"default"/
+        asked = final = 0
+      }
+      current && /"type":"response_item","payload":\{"type":"function_call"/ && /"name":"request_user_input_async"/ {
+        asked = 1
+        final = 0
+      }
+      asked && /"type":"event_msg","payload":\{"type":"agent_message"/ && /"phase":"final_answer"/ {
+        final = /"message":"[^"]/ && !/"(delivery|questions)":/
+      }
+      asked && /"type":"event_msg","payload":\{"type":"item_completed"/ && /"item":\{"type":"AgentMessage"/ && /"phase":"final_answer"/ {
+        final = index($0, "\"turn_id\":\"" turn "\"") && /"text":"[^"]/ && !/"(delivery|questions)":/
+      }
+      END { exit !final }'
+}
+
 # Ledger of permission dialogs that are currently open, one "<agent> <tool>"
 # per line. Claude Code fires no "permission granted" event, so an approved
 # dialog is only observable as the PostToolUse of the tool it was gating, and
@@ -163,7 +223,7 @@ LSOF
 # without wiping a dialog another agent is still showing.
 pend_add()   { printf '%s %s\n' "$AG" "$1" >> "$PEND"; }
 # Forget every open dialog, and a Codex question still waiting for an answer.
-pend_clear() { rm -f "$PEND" "$ASKED"; }
+pend_clear() { rm -f "$PEND" "$ASKED" "$REVIEW"; }
 pend_empty() { [ ! -s "$PEND" ]; }
 # Drop the FIRST "<agent> <tool>" line; succeed only if one was dropped, so
 # two parallel dialogs for the same tool must each be answered.
@@ -181,13 +241,40 @@ pend_drop_agent() {
   awk -v a="$AG " 'index($0, a) != 1' "$PEND" > "$PEND.$$" && mv -f "$PEND.$$" "$PEND"
 }
 
-# Record which process owns this session, once.
-if [ ! -f "$META" ] && [ "$EVENT" != SessionEnd ]; then
-  HOST=$(host_pid)
-  [ "$KIND" = codex ] && [ -n "$HOST" ] && HOST=$(codex_client "$HOST")
-  put "$META" "pid=$HOST
+# A resumed Codex thread can move to another window while the old app
+# server is still running. Refresh its owner on resume and on a new prompt.
+# Keep the server pid separate from the CLI pid so late tool and teardown
+# events from the old window cannot repaint or delete the new one's state.
+CLAIM=0
+[ -f "$META" ] || CLAIM=1
+if [ "$KIND" = codex ]; then
+  case "$EVENT" in
+    SessionStart|UserPromptSubmit) CLAIM=1 ;;
+    *)
+      OWNER=
+      while IFS= read -r line; do
+        case $line in server=*) OWNER=${line#server=}; break ;; esac
+      done 2>/dev/null < "$META"
+      if [ -n "$OWNER" ] && [ "$OWNER" != "$PPID" ]; then
+        SERVER=$(host_pid)
+        [ -z "$SERVER" ] || [ "$OWNER" = "$SERVER" ] || exit 0
+      fi ;;
+  esac
+fi
+if [ "$CLAIM" = 1 ] && [ "$EVENT" != SessionEnd ]; then
+  SERVER=$(host_pid)
+  HOST=$SERVER EXTRA=
+  if [ "$KIND" = codex ]; then
+    [ -z "$SERVER" ] || HOST=$(codex_client "$SERVER")
+    EXTRA="
+server=$SERVER
+reviewer_checked=1"
+  fi
+  if [ -n "$HOST" ] || [ ! -f "$META" ]; then
+    put "$META" "pid=$HOST
 cwd=$CWD
-agent=$KIND"
+agent=$KIND$EXTRA"
+  fi
 fi
 
 # Map to an action: prefer the real event name, fall back to the argv hint.
@@ -229,7 +316,13 @@ case "$ACTION" in
     set_state idle
     ;;
   working)
-    pend_clear
+    # A context compaction is still the same turn. There may be an
+    # unanswered card even if the agent has run other tools since.
+    if [ "$KIND" = codex ] && [ "$EVENT" = SessionStart ] && [ "$SRC" = compact ]; then
+      rm -f "$PEND"
+    else
+      pend_clear
+    fi
     set_state orange
     ;;
   pre)
@@ -244,9 +337,8 @@ case "$ACTION" in
         set_state red
         ;;
       *)
-        # Codex's plan-mode question (request_user_input_async) returns at
-        # once and the turn ends with Stop while the question waits for your
-        # next prompt, so remember it for Stop.
+        # An asynchronous question returns immediately. At Stop it may
+        # still be waiting or the agent may have finished the task.
         [ "$TOOL" = request_user_input_async ] && : > "$ASKED"
         pend_drop_agent
         if pend_empty && ! sub_after_done; then set_state orange; fi
@@ -276,7 +368,7 @@ case "$ACTION" in
     # In auto mode the tray reads red from Claude Code's registry instead.
     case "$MODE" in
       auto|bypassPermissions|dontAsk) : ;;
-      *) pend_add "$TOOL"; set_state red ;;
+      *) if ! codex_auto_review; then pend_add "$TOOL"; set_state red; fi ;;
     esac
     ;;
   attention)
@@ -310,12 +402,13 @@ case "$ACTION" in
     # Stop, or StopFailure (an API error ended the turn): either way the turn
     # is over and the result — or the error — is waiting for you. A turn that
     # asked Codex's plan-mode question is waiting for your answer instead.
-    if [ -e "$ASKED" ]; then NEXT=red; else NEXT=green; fi
+    NEXT=green
+    if [ -e "$ASKED" ] && ! codex_final_after_question; then NEXT=red; fi
     pend_clear
     set_state "$NEXT"
     ;;
   end)
-    rm -f "$FILE" "$PEND" "$META" "$ASKED"
+    rm -f "$FILE" "$PEND" "$META" "$ASKED" "$REVIEW"
     CUR=
     ;;
 esac
