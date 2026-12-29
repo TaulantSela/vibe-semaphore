@@ -442,8 +442,10 @@ bash plugin/scripts/forward.sh "$VER" &
 B=$!
 quietly '! alive "$B" || [ "$(forwarder)" = "$B" ]'
 : > "$SEMAPHORE_STATE_DIR/.go"
+# The PID is visible before forward.sh installs its EXIT trap. Wait for
+# the pipe created after that trap before testing a graceful shutdown.
 eventually "only the process that claimed the dead lock starts" \
-  '[ "$(forwarder)" = "$A" ] && alive "$A" && ! alive "$B"'
+  '[ "$(forwarder)" = "$A" ] && alive "$A" && ! alive "$B" && [ -p "$LOCK/poke" ]'
 kill "$A" "$B" 2>/dev/null
 wait "$A" "$B" 2>/dev/null
 eventually "the replacement releases the lock" '[ ! -e "$LOCK" ]'
@@ -452,7 +454,7 @@ eventually "the replacement releases the lock" '[ ! -e "$LOCK" ]'
 mkdir "$LOCK"
 touch -t 200001010000 "$LOCK"
 cx PreToolUse Read
-eventually "a stale lock without a pid is reclaimed" 'alive "$(forwarder)"'
+eventually "a stale lock without a pid is reclaimed" 'alive "$(forwarder)" && [ -p "$LOCK/poke" ]'
 kill "$(forwarder)" 2>/dev/null
 quietly '[ ! -e "$LOCK" ]'
 
