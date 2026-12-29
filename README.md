@@ -37,7 +37,7 @@ Claude or Codex:
 🔴  bookslot-3f · Claude — permission prompt
 🔴  komshi-a1 · Claude — input needed
 🟢  watchcrop-07 · Claude — finished 2m ago
-🟠  portfolio · Codex — working
+🟠  Fix the mobile menu · portfolio · Codex — working
 ```
 
 Click a session to jump to its tab ([below](#jumping-to-a-session)); that
@@ -45,6 +45,13 @@ also marks a finished session as seen, and so does looking at its tab
 yourself ([below](#seen-without-a-click)). Otherwise green lasts 10 minutes
 after a turn ends, and **Mark finished as seen** clears it for every session
 at once.
+
+**Remove finished sessions** lets you remove one finished row or all of
+them, including gray rows you've already seen. This only changes your tray.
+Your chats, history and editor tabs stay intact. A removed session returns
+when it starts working again. To bring the rows back sooner, choose
+**Restore removed sessions**. The tray remembers which finishes you removed
+across restarts in `~/.claude/semaphore/.removed.json`.
 
 ## Install
 
@@ -132,9 +139,24 @@ beside the new ones.
 
 For Codex sessions:
 
-- The menu marks them, as in `🟠  bookslot · Codex — working`.
-- 🔴 means an approval dialog is open, or the turn ended with a plan-mode
-  question that waits for your answer.
+- The menu shows the conversation title, VS Code workspace, agent and,
+  for remote sessions, machine. For example, `🟠  Add calendar filters · personal · Codex · devbox — working`.
+  When workspace and machine have the same name, it appears once. If the
+  workspace is unknown, the menu uses the project folder.
+  The tray reads local titles from Codex's `session_index.jsonl`. For Remote
+  SSH it uses the [VS Code extension](#codex-editor-tabs) and the system
+  `sqlite3` tool to read that window's cached Sessions list on your computer.
+  If a title isn't available, you still see the workspace. Identical Codex
+  rows get chat numbers in a stable order.
+- 🔴 means an approval dialog is open or a question needs your answer.
+  Codex can keep running tools while its Question card is open. The tray
+  checks the current turn's question and reply IDs in the local session
+  file and keeps the light red until you answer or skip the questions.
+  In default mode a regular final answer also closes an earlier card.
+  In plan mode Codex can stop and still wait for your answer.
+- Automatic approval reviews stay 🟠. The hook checks the current turn's
+  reviewer in Codex's local session file. If it can't tell who reviews the
+  request, it shows 🔴 so you won't miss a real dialog.
 - Codex reports your answer to a dialog at once: approving runs the command
   and the light turns 🟠; declining with Esc ends the turn and leaves ⚪️, as
   does pressing Esc while Codex works.
@@ -175,6 +197,11 @@ own once you reconnect.
 
 Good to know:
 
+- For live Codex Question cards, the forwarder uses Python 3.7 or newer
+  when available on the remote machine. It checks replies there and sends
+  only the resulting color in the existing status report. Questions,
+  answers and their IDs stay on that machine. Without Python or a readable
+  session file, the forwarder uses the hook state alone.
 - Clicking a remote session brings forward the VS Code Remote-SSH window
   that shows it, when the remote machine runs Linux: a chat in the window's
   Claude Code or Codex panel opens there, and for a session in the window's
@@ -242,9 +269,9 @@ Click a session in the menu to bring it to the front:
   tab, in the window that hosts it, whether or not that tab is already
   open. The first time, VS Code asks *Allow 'Claude Code' extension to open
   this URI?*; tick **Do not ask me again for this extension**.
-- **Codex in VS Code**: the thread's chat in the Codex panel of the window
-  that runs it. The first time, VS Code asks the same about the *Codex –
-  OpenAI’s coding agent* extension.
+- **Codex in VS Code** opens the chat in the window that runs it. With the
+  [optional VS Code extension](#codex-editor-tabs), the chat opens as an
+  editor tab. Without it, Codex opens the chat in its sidebar.
 - **Terminal and iTerm2** on macOS: the tab running the session. macOS asks
   once whether Vibe Semaphore may control the terminal.
 - **Any other app** on macOS: the app running the session.
@@ -258,8 +285,8 @@ host, which keeps its window's log folder open (on Windows, through VS Code's
 logs instead). If it cannot tell the window, it only brings VS Code forward:
 any other window would open the session a second time.
 
-Codex works the same way with its extension's link,
-`vscode://openai.chatgpt/local/<thread id>`. Each VS Code window runs its
+Codex's own link, `vscode://openai.chatgpt/local/<thread id>`, always
+points at the sidebar. Each VS Code window runs its
 own Codex app server, started by that window's extension host, and the
 thread's hooks run under it. A Codex CLI started in VS Code's terminal gets
 no link, since the panel would open its thread a second time.
@@ -282,6 +309,32 @@ only, that window is the one.
 
 `vibe-semaphore --status` shows where a click on each session goes, and
 `vibe-semaphore --open <session id>` does what the click does.
+
+### Codex editor tabs
+
+The optional [Vibe Semaphore Tabs extension](vscode/) opens Codex
+conversations as editor tabs from the tray. Install it on
+the computer that runs the tray, including for Remote SSH. From this
+repository with Node.js 22 or later and the VS Code CLI installed, run
+
+```bash
+cd vscode
+npm run package
+code --install-extension ./vibe-semaphore.vsix
+```
+
+VS Code may prompt you to let Vibe Semaphore Tabs open the link.
+The extension selects the tab in its original editor group or opens a
+pinned editor tab for a closed or sidebar-only chat. A link delivered to
+another window does nothing. The extension records just the host process
+ID and workspace storage ID in the window's log folder. The tray uses the
+workspace name in the menu and keeps titles out of remote reports. To remove it,
+uninstall **Vibe Semaphore Tabs** from VS Code's Extensions view.
+
+A **New Codex Agent** editor can keep a generic address. The first click
+opens the same conversation in a tab with its own address, leaving the
+generic editor alone. Later clicks reuse the named tab. Run
+`vibe-semaphore --status` to check which rows open a **Codex editor tab**.
 
 ## Seen without a click
 
@@ -432,6 +485,7 @@ Tests:
 
 ```bash
 (cd tray && go test ./...)   # session merging, priority, click targets
+(cd vscode && npm test)      # routing to a specific Codex editor tab
 tests/state_test.sh          # hook script scenarios
 tests/forward_test.sh        # forwarding from a machine without a screen (needs python3)
 tests/bootstrap_test.sh      # installing, updating and restarting the tray (needs cc)
