@@ -57,11 +57,12 @@ const (
 var priority = map[string]int{stRed: 0, stGreen: 1, stOrange: 2, stIdle: 3}
 
 type hookFile struct {
-	state string
-	mtime time.Time
-	pid   int
-	cwd   string
-	agent string
+	state           string
+	mtime           time.Time
+	pid             int
+	cwd             string
+	agent           string
+	reviewerChecked bool
 }
 
 // agentCodex marks a Codex session. Claude Code's sessions say "claude", or
@@ -157,6 +158,8 @@ func readHooks(dir string) map[string]hookFile {
 				if v == agentCodex {
 					h.agent = v
 				}
+			case "reviewer_checked":
+				h.reviewerChecked = v == "1"
 			}
 		}
 		out[id] = h
@@ -203,7 +206,8 @@ func readRegistry(dir string, alive func(int) bool) (live map[string]regEntry, d
 }
 
 // buildSessions merges both sources, and the sessions other machines report,
-// into one list, sorted by display priority then recency. gone lists hook-file
+// into one list, sorted by display priority then recency, with active rows
+// kept in a stable order. gone lists hook-file
 // session ids whose process is known to be dead, so the caller can delete
 // their files.
 func buildSessions(hooks map[string]hookFile, live map[string]regEntry, regDead map[string]bool,
@@ -241,7 +245,7 @@ func buildSessions(hooks map[string]hookFile, live map[string]regEntry, regDead 
 		if h.pid <= 0 && now.Sub(h.mtime) > staleAfter {
 			continue
 		}
-		s := session{id: id, name: rowName(displayName("", h.cwd, "", id), h.agent, ""),
+		s := session{id: id, name: projectRow(h.cwd, id, h.agent, ""),
 			state: h.state, since: h.mtime, pid: h.pid, agent: h.agent}
 		switch h.state {
 		case stOrange:
@@ -274,10 +278,17 @@ func buildSessions(hooks map[string]hookFile, live map[string]regEntry, regDead 
 		}
 	}
 
-	disambiguate(ss)
 	sort.SliceStable(ss, func(i, j int) bool {
 		if pi, pj := priority[ss[i].state], priority[ss[j].state]; pi != pj {
 			return pi < pj
+		}
+		// Each tool call touches the hook file. Sorting by that time swaps
+		// working rows under the pointer as the agents take turns.
+		if ss[i].state == stOrange && len(ss) <= maxSlots {
+			if ss[i].breathe != ss[j].breathe {
+				return ss[i].breathe
+			}
+			return ss[i].id < ss[j].id
 		}
 		if !ss[i].since.Equal(ss[j].since) {
 			return ss[i].since.After(ss[j].since)
@@ -430,9 +441,12 @@ func displayName(regName, regCwd, hookCwd, id string) string {
 // name), then its agent, "Claude" or "Codex", then the machine it runs on when
 // that is not this one.
 func rowName(project, agent, machine string) string {
-	name := project + " · Claude"
+	name := "Claude"
 	if agent == agentCodex {
-		name = project + " · Codex"
+		name = "Codex"
+	}
+	if project != "" && (agent != agentCodex || !strings.EqualFold(project, machine)) {
+		name = project + " · " + name
 	}
 	if machine != "" {
 		name += " · " + machine
@@ -440,16 +454,52 @@ func rowName(project, agent, machine string) string {
 	return name
 }
 
-// disambiguate suffixes repeated names (two tabs in one folder) with a short id.
-func disambiguate(ss []session) {
-	count := map[string]int{}
-	for _, s := range ss {
-		count[s.name]++
+func projectRow(cwd, id, agent, machine string) string {
+	if agent == agentCodex {
+		id = "" // a missing project shouldn't turn into a UUID in the menu
+	}
+	return rowName(printable(displayName("", cwd, "", id), 64), agent, machine)
+}
+
+// Prepend the conversation title before comparing labels. Two chats can
+// have the same title, including after truncation. Number those in stable
+// thread order, independent of their current status or the order of clicks.
+func labelSessions(ss []session, titles chatTitles) {
+	ids := map[string][]string{}
+	for i := range ss {
+		s := &ss[i]
+		label := titles[s.titleKey()]
+		if label.workspace != "" {
+			s.name = rowName(label.workspace, s.agent, s.remote)
+		}
+		if label.title != "" {
+			s.name = label.title + " · " + s.name
+		}
+		ids[s.name] = append(ids[s.name], s.id)
+	}
+	for _, group := range ids {
+		sort.Strings(group)
 	}
 	for i := range ss {
-		if count[ss[i].name] > 1 && len(ss[i].id) >= 4 {
-			ss[i].name = fmt.Sprintf("%s (%s)", ss[i].name, ss[i].id[:4])
+		s := &ss[i]
+		group := ids[s.name]
+		if len(group) < 2 {
+			continue
 		}
+		if s.agent == agentCodex {
+			n := sort.SearchStrings(group, s.id) + 1
+			s.name = fmt.Sprintf("Chat %d · %s", n, s.name)
+			continue
+		}
+		n := min(4, len(s.id))
+		for _, other := range group {
+			if other != s.id {
+				for n < len(s.id) && strings.HasPrefix(other, s.id[:n]) {
+					n++
+				}
+			}
+		}
+		s.name += " (" + s.id[:n] + ")"
 	}
 }
 

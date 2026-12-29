@@ -310,7 +310,7 @@ func remoteSessions(hosts []remoteHost, now time.Time) []session {
 			}
 			s := session{
 				id:      r.id,
-				name:    rowName(printable(displayName("", unescapeJSON(r.cwd), "", r.id), 64), agent, label),
+				name:    projectRow(unescapeJSON(r.cwd), r.id, agent, label),
 				state:   r.state,
 				since:   h.received.Add(-r.age),
 				remote:  label,

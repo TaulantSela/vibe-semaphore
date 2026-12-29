@@ -138,12 +138,20 @@ running() { pgrep -f "${1:-$TRAY_RE}" | sort | tr '\n' ' ' | sed 's/ $//'; }
 # running_version [RE] prints the version of the one running tray, "none",
 # or "N trays" when more than one runs.
 running_version() {
-  local pids n
+  local pids n v i
   pids=$(running "${1:-$TRAY_RE}")
   n=$(echo "$pids" | wc -w | tr -d ' ')
   case $n in
     0) echo none ;;
-    1) awk -v p="$pids" '$2 == p { v = $1 } END { print (v == "" ? "unlogged" : v) }' "$FAKE_LOG" ;;
+    1)
+      # On macOS pgrep can see a newly built binary before main runs.
+      # Give that same process time to take the port and log its version.
+      for i in {1..20}; do
+        v=$(awk -v p="$pids" '$2 == p { v = $1 } END { print v }' "$FAKE_LOG")
+        [ -z "$v" ] && kill -0 "$pids" 2>/dev/null || break
+        sleep 0.05
+      done
+      echo "${v:-unlogged}" ;;
     *) echo "$n trays" ;;
   esac
 }

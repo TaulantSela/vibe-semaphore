@@ -1,0 +1,18 @@
+{
+  "name": "vibe-semaphore-tabs",
+  "displayName": "Vibe Semaphore Tabs",
+  "description": "Open Codex conversations in editor tabs from the Vibe Semaphore tray.",
+  "publisher": "taulantsela",
+  "version": "0.2.0",
+  "license": "MIT",
+  "repository": "https://github.com/TaulantSela/vibe-semaphore",
+  "engines": { "vscode": "^1.96.0" },
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished", "onUri"],
+  "main": "./extension.js",
+  "files": ["extension.js", "LICENSE", "README.md"],
+  "scripts": {
+    "test": "node --test extension.test.js",
+    "package": "npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out vibe-semaphore.vsix"
+  }
+}

@@ -34,6 +34,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/systray"
@@ -104,6 +105,10 @@ func listenAddr() string {
 // tracker holds the tray's view of the world between refreshes.
 type tracker struct {
 	acked    map[string]time.Time // session id → when you marked it seen
+	removed  removedTurns         // only the finishes removed from this menu
+	hidden   int
+	reviews  map[string]reviewCheck // Codex approvals and questions
+	titles   titleCache
 	sessions []session
 	state    string
 	count    int
@@ -117,17 +122,23 @@ var updateFile = latestFile()
 
 func (t *tracker) refresh(now time.Time) {
 	hooks := readHooks(stateDir)
+	t.checkReviews(hooks, stateDir)
 	live, dead := readRegistry(registryDir, pidAlive)
 	var remote []session
 	if t.remote != nil {
 		remote = t.remote(now)
 	}
 	ss, gone := buildSessions(hooks, live, dead, remote, pidAlive, t.acked, now)
+	total := len(ss)
+	ss = t.removed.visible(ss)
+	t.hidden = total - len(ss)
+	t.titles.label(ss, now)
 	for _, id := range gone {
-		for _, suffix := range []string{"", ".pending", ".meta", ".asked"} {
+		for _, suffix := range []string{"", ".pending", ".meta", ".asked", ".review"} {
 			_ = os.Remove(filepath.Join(stateDir, id+suffix))
 		}
 		delete(t.acked, id)
+		delete(t.removed, id)
 	}
 	t.sessions = ss
 	t.state, t.count = aggregate(ss)
@@ -190,8 +201,9 @@ func (t *tracker) byID(id string) (session, bool) {
 func cliTracker() (*tracker, []remoteHost) {
 	hosts, _ := fetchRemote(listenAddr())
 	return &tracker{
-		acked:  map[string]time.Time{},
-		remote: func(now time.Time) []session { return remoteSessions(hosts, now) },
+		acked:   map[string]time.Time{},
+		removed: loadRemoved(stateDir),
+		remote:  func(now time.Time) []session { return remoteSessions(hosts, now) },
 	}, hosts
 }
 
@@ -242,6 +254,18 @@ func openSession(prefix string) int {
 	return 0
 }
 
+// A row may change while a click waits for the event loop. Capture the
+// displayed thread at the click, never look up the row number afterwards.
+type sessionSlot struct{ atomic.Pointer[session] }
+
+func (slot *sessionSlot) forward(ch <-chan struct{}, clicks chan<- string) {
+	for range ch {
+		if s := slot.Load(); s != nil {
+			clicks <- s.id
+		}
+	}
+}
+
 func onReady(remote *remoteStore) {
 	buildFrames()
 
@@ -266,21 +290,21 @@ func onReady(remote *remoteStore) {
 	updateItem := systray.AddMenuItem("", "Open the update instructions")
 	updateItem.Hide()
 	seenItem := systray.AddMenuItem("Mark finished as seen", "Stop showing green for tasks you have already looked at")
+	removal := newRemovalMenu()
 	resetItem := systray.AddMenuItem("Reset to idle", "Clear the plugin's state files")
 	quitItem := systray.AddMenuItem("Quit", "")
 
-	clicks := make(chan int)
+	clicks := make(chan string, maxSlots)
+	rows := make([]sessionSlot, maxSlots)
 	for i, it := range slots {
-		go func(i int, ch chan struct{}) {
-			for range ch {
-				clicks <- i
-			}
-		}(i, it.ClickedCh)
+		go rows[i].forward(it.ClickedCh, clicks)
 	}
 
 	t := &tracker{
-		acked:  map[string]time.Time{},
-		remote: func(now time.Time) []session { return remoteSessions(remote.live(now), now) },
+		acked:   map[string]time.Time{},
+		removed: loadRemoved(stateDir),
+		titles:  titleCache{done: make(chan chatTitles, 1)},
+		remote:  func(now time.Time) []session { return remoteSessions(remote.live(now), now) },
 	}
 	shown := "" // state currently painted
 	frame := 0  // animation frame within the current state
@@ -310,7 +334,6 @@ func onReady(remote *remoteStore) {
 	seenEnabled := true
 	title, tooltip := " ", ""
 	painted := ""
-	slotIDs := make([]string, maxSlots)
 
 	animating := func() bool {
 		return t.state == stRed || (t.state == stOrange && t.breathe)
@@ -347,16 +370,17 @@ func onReady(remote *remoteStore) {
 			}
 		}
 		for i, it := range slots {
-			slotIDs[i] = ""
 			switch {
 			case i < len(t.sessions) && (i < maxSlots-1 || len(t.sessions) == maxSlots):
 				setText(it, sessionLine(t.sessions[i], now))
-				slotIDs[i] = t.sessions[i].id
+				rows[i].Store(&t.sessions[i])
 				setVisible(it, true)
 			case i == maxSlots-1 && len(t.sessions) > maxSlots:
+				rows[i].Store(nil)
 				setText(it, fmt.Sprintf("…and %d more", len(t.sessions)-(maxSlots-1)))
 				setVisible(it, true)
 			default:
+				rows[i].Store(nil)
 				setVisible(it, false)
 			}
 		}
@@ -376,10 +400,20 @@ func onReady(remote *remoteStore) {
 				seenItem.Disable()
 			}
 		}
+		removal.render(t, now, setText, setVisible)
 		draw()
 	}
 
-	t.refresh(time.Now())
+	refresh := func(now time.Time, changed bool) {
+		previous := len(t.removed)
+		t.refresh(now)
+		if changed || previous != len(t.removed) {
+			if err := t.removed.save(stateDir); err != nil {
+				fmt.Fprintln(os.Stderr, "Saving removed sessions:", err)
+			}
+		}
+	}
+	refresh(time.Now(), false)
 	render(time.Now())
 
 	go func() {
@@ -435,12 +469,13 @@ func onReady(remote *remoteStore) {
 			}
 			animEvery = every
 		}
-		update := func() {
+		repaint := func(changed bool) {
 			now := time.Now()
-			t.refresh(now)
+			refresh(now, changed)
 			render(now)
 			syncAnim()
 		}
+		update := func() { repaint(false) }
 		syncAnim()
 
 		// Whether you have looked at a finished session (seen.go) is checked
@@ -466,6 +501,9 @@ func onReady(remote *remoteStore) {
 				settle.Reset(debounce)
 			case <-remote.changed:
 				settle.Reset(debounce)
+			case names := <-t.titles.done:
+				t.titles.names, t.titles.loading = names, false
+				update()
 			case <-errs:
 			case <-settle.C:
 				update()
@@ -481,11 +519,9 @@ func onReady(remote *remoteStore) {
 			case <-animC:
 				frame++
 				draw()
-			case i := <-clicks:
-				if id := slotIDs[i]; id != "" {
-					if s, ok := t.byID(id); ok {
-						go goTo(s) // shells out; keep the loop free
-					}
+			case id := <-clicks:
+				if s, ok := t.byID(id); ok {
+					go goTo(s)                 // shells out; keep the loop free
 					t.markSeen(time.Now(), id) // you are going to look at it
 					update()
 				}
@@ -494,7 +530,14 @@ func onReady(remote *remoteStore) {
 			case <-seenItem.ClickedCh:
 				t.markSeen(time.Now(), "")
 				update()
+			case selected := <-removal.clicks:
+				t.removeFinished(selected)
+				repaint(true)
+			case <-removal.restore.ClickedCh:
+				clear(t.removed)
+				repaint(true)
 			case <-resetItem.ClickedCh:
+				clear(t.removed)
 				entries, _ := os.ReadDir(stateDir)
 				for _, e := range entries {
 					_ = os.Remove(filepath.Join(stateDir, e.Name()))

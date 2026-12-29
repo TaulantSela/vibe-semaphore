@@ -15,6 +15,7 @@ func allAlive(int) bool { return true }
 
 func build(hooks map[string]hookFile, live map[string]regEntry) []session {
 	ss, _ := buildSessions(hooks, live, map[string]bool{}, nil, allAlive, map[string]time.Time{}, now)
+	labelSessions(ss, nil)
 	return ss
 }
 
@@ -169,6 +170,40 @@ func TestBreathingOnlyWhenActuallyBusy(t *testing.T) {
 	}
 }
 
+func TestWorkingRowsStayPutBetweenToolCalls(t *testing.T) {
+	hooks := map[string]hookFile{
+		"a": {state: stOrange, mtime: now.Add(-time.Second)},
+		"b": {state: stOrange, mtime: now},
+	}
+	before := build(hooks, nil)
+	hooks["a"] = hookFile{state: stOrange, mtime: now}
+	hooks["b"] = hookFile{state: stOrange, mtime: now.Add(-time.Second)}
+	after := build(hooks, nil)
+	if before[0].id != after[0].id {
+		t.Error("a busy session changed position on the next tool call")
+	}
+}
+
+func TestQueuedClickFollowsTheSessionWhenRowsReorder(t *testing.T) {
+	var slot sessionSlot
+	slot.Store(&session{id: "original"})
+	ch := make(chan struct{})
+	clicks := make(chan string, 2)
+	done := make(chan struct{})
+	go func() {
+		slot.forward(ch, clicks)
+		close(done)
+	}()
+	ch <- struct{}{}
+	close(ch)
+	<-done
+	slot.Store(&session{id: "replacement"})
+	close(clicks)
+	if got := <-clicks; got != "original" {
+		t.Fatalf("queued click selects %q", got)
+	}
+}
+
 func TestNamesAreDisambiguated(t *testing.T) {
 	ss := build(map[string]hookFile{
 		"aaaa1111": {state: stOrange, mtime: now, cwd: "/p/bookslot"},
@@ -184,6 +219,21 @@ func TestNamesAreDisambiguated(t *testing.T) {
 	}
 	if names["cccc3333"] != "komshi · Claude" {
 		t.Errorf("windows cwd name = %q", names["cccc3333"])
+	}
+}
+
+func TestCodexNamesSharingATimestamp(t *testing.T) {
+	const label = "bookslot · Codex · devbox"
+	ss := []session{
+		{name: label, agent: agentCodex, id: "01a2bdb3-7d43-7000-8000-000000000001"},
+		{name: label, agent: agentCodex, id: "01a2bdda-0000-7000-8000-000000000002"},
+		{name: label, agent: agentCodex, id: "01a2bdb3-7d47-7000-8000-000000000003"},
+	}
+	labelSessions(ss, nil)
+	for i, want := range []string{"Chat 1", "Chat 3", "Chat 2"} {
+		if ss[i].name != want+" · "+label {
+			t.Errorf("session %d = %q, want %q", i, ss[i].name, want)
+		}
 	}
 }
 

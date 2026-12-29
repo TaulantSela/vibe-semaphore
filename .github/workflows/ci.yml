@@ -87,6 +87,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Codex editor tab routing
+        run: node --test vscode/extension.test.js
+
       - name: Hook files and manifests are valid JSON
         run: |
           for f in plugin/hooks/hooks.json plugin/hooks/codex.json \

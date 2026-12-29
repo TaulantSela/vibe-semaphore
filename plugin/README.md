@@ -19,7 +19,9 @@ Vibe Semaphore was called claude-semaphore until version 0.5.0.
 - **Hooks** write one small state file per session to `~/.claude/semaphore/`.
   Each file holds the light's state, the agent's process id, the project
   folder and the tools waiting for permission. The session's end deletes
-  them.
+  them. When Codex requests permission, the hook checks the reviewer
+  for the current turn in the local transcript. It remembers the turn ID
+  during automatic review so the tray can stay orange.
 - **`scripts/forward.sh`** runs only on a machine without a screen (Linux
   with neither `DISPLAY` nor `WAYLAND_DISPLAY`, such as a devbox you reach
   over ssh), and only while something listens on its port 47816, which your
@@ -28,6 +30,9 @@ Vibe Semaphore was called claude-semaphore until version 0.5.0.
   old version's. It sends the sessions' states to 127.0.0.1:47816 when they
   change and every 15 seconds, deletes the files of sessions whose process
   has died, and exits when the last session ends.
+  With Python 3.7 or later, `scripts/codex_status.py` checks for outstanding
+  Codex questions on that machine while the agent works. The report carries
+  the resulting color. Question text, answers and question IDs stay local.
 - **`scripts/bootstrap.sh`** runs at session start. On first run, and when
   the plugin version changes, it downloads the tray app for your platform
   from this repository's GitHub Releases. It runs the download only if its
@@ -40,7 +45,16 @@ Vibe Semaphore was called claude-semaphore until version 0.5.0.
   that tray, removes its start at login and leaves a two-line script at
   its path that starts the new tray.
 - **The tray app** reads those state files and Claude Code's session
-  registry (`~/.claude/sessions/`). It also listens on 127.0.0.1:47816, the
+  registry (`~/.claude/sessions/`). For older Codex hooks, the tray checks
+  VS Code's local extension log for automatic review. It checks question
+  and reply IDs in active Codex session files and reads titles from the
+  local session index. Removing a finished row stores its session ID,
+  completion time and remote flag in `~/.claude/semaphore/.removed.json`
+  so the tray can keep it hidden until its next turn or until you restore it.
+  An optional VS Code extension opens or
+  selects Codex editor tabs by thread ID and lets the tray find the window's
+  workspace name and Remote SSH titles on your computer.
+  The tray also listens on 127.0.0.1:47816, the
   port that keeps it to one copy, where it accepts small status reports from
   remote machines that forward the port over ssh. It makes no network
   requests and sends nothing anywhere. When a newer version has been out for

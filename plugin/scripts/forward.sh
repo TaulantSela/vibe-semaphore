@@ -38,7 +38,8 @@
 #   .name       optional: the name the tray shows for this machine instead
 #               of its hostname
 #
-# Linux and macOS, bash 3.2 or later. Needs nothing but bash's /dev/tcp.
+# Linux and macOS, bash 3.2 or later. Optional Python 3.7+ for live
+# Codex question cards and compatibility with older hooks.
 
 export LC_ALL=C # byte counts for Content-Length
 trap '' PIPE    # a tray that hangs up mid-request must not end the loop
@@ -50,6 +51,9 @@ LOCK="$STATE_DIR/.forward"
 POKE="$LOCK/poke"
 VERSION=${1:-}
 REPLACE=${2:-}
+CODEX_STATUS="$(dirname "$0")/codex_status.py"
+command -v python3 >/dev/null 2>&1 || CODEX_STATUS=
+CURSORS=()
 
 log() {
   [ -n "${SEMAPHORE_LOG:-}" ] || return 0
@@ -228,10 +232,11 @@ EOF
 # The fields mirror the files state.sh writes; age is how long the session
 # has been in its state, so the two machines' clocks never need to agree.
 snapshot() {
-  local f id mt st line pid cwd agent now age name= wins= conn
+  local f id mt st line pid cwd agent now age name= wins= conn result
   local -a files
   files=()
   COUNT=0
+  WATCH=0
   { read -r name < "$STATE_DIR/.name"; } 2>/dev/null
   editor_windows
   while read -r _ conn; do
@@ -274,12 +279,29 @@ ${wins:+windows$wins
       # Sessions belong to this user, so "no such process" and "someone
       # else's process" both mean the session's own process is gone.
       if ! kill -0 "$pid" 2>/dev/null; then
-        rm -f "$f" "$f.pending" "$f.meta" "$f.asked"
+        rm -f "$f" "$f.pending" "$f.meta" "$f.asked" "$f.review"
         log "dropped ${id:0:8}: process $pid is gone"
         continue
       fi
     elif [ $((now - mt)) -gt 43200 ]; then
       continue # nothing to check it by: forget it after 12 hours, as the tray does
+    fi
+    # Codex can leave a Question card open while more tools run. The
+    # helper checks the journal on this host and returns a color plus a
+    # private cursor for the next read. It verifies file identity so a
+    # change in session order is harmless. Never send the cursor.
+    if [ "$agent" = codex ] && { [ "$st" = orange ] || [ "$st" = red ]; } && [ -f "$CODEX_STATUS" ]; then
+      result=$(python3 -IS "$CODEX_STATUS" "$f" "$st" 2>/dev/null <<< "${CURSORS[$COUNT]:-}")
+      case $result in
+        red\ *|orange\ *|green\ *)
+          st=${result%% *}
+          CURSORS[$COUNT]=${result#* }
+          # The hook can beat the actual card to disk. Recheck an
+          # announced question promptly even when the result is orange.
+          if [ "$st" = red ] || { [ "$st" = orange ] && [ -f "$f.asked" ]; }; then WATCH=1; fi ;;
+      esac
+    else
+      CURSORS[$COUNT]=
     fi
     age=$((now - mt))
     [ "$age" -ge 0 ] || age=0
@@ -353,6 +375,8 @@ while :; do
   rc=$?
   log "sent $COUNT session(s): $rc"
   WAIT=$BEAT DEAF=
+  # A reply can arrive without another hook. Refresh the light promptly.
+  if [ "$rc" = 0 ] && [ "$WATCH" = 1 ] && [ "$WAIT" -gt 2 ]; then WAIT=2; fi
   if [ "$rc" = 2 ]; then
     # Back off, up to 5 minutes: while no tray answers, ssh reports every
     # attempt as a failed connect in the terminal that holds the forward.
