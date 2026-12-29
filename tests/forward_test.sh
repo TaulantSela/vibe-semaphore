@@ -11,6 +11,7 @@ set -u
 cd "$(dirname "$0")/.."
 SCRIPT=plugin/scripts/state.sh
 W=$(mktemp -d)
+export CODEX_HOME="$W/codex"
 export SEMAPHORE_STATE_DIR="$W/state" SEMAPHORE_FORWARD=1 SEMAPHORE_BEAT=1
 mkdir -p "$SEMAPHORE_STATE_DIR" "$W/posts"
 LOCK="$SEMAPHORE_STATE_DIR/.forward"
@@ -150,8 +151,114 @@ check "and the session's agent and folder" 'latest | grep -qx "agent codex" && l
 cx PreToolUse Bash '"tool_input":{"command":"touch ~/x"}'
 cx PermissionRequest Bash '"tool_input":{"command":"touch ~/x"}'; expect_sent red    "approval dialog shown"
 cx PostToolUse Bash '"tool_input":{"command":"touch ~/x"}';       expect_sent orange "approved"
+printf '%s\n' '{"type":"turn_context","payload":{"turn_id":"turn-1","approvals_reviewer":"auto_review"}}' > "$W/rollout.jsonl"
+N=$(posts)
+cx PermissionRequest Bash "\"transcript_path\":\"$W/rollout.jsonl\",\"tool_input\":{}"
+eventually "report after automatic approval request" '[ "$(posts)" -gt "$N" ]'
+expect_sent orange "automatic review stays working on the remote machine"
+check "no rollout path or review settings forwarded" '! latest | grep -Eq "rollout|approvals_reviewer|auto_review"'
 cx Stop;                                                        expect_sent green  "turn finished"
 check "every event reused that one forwarder" '[ "$(forwarder)" = "$FPID" ] && [ "$(pgrep -f "plugin/scripts/forward.sh" | wc -l | tr -d " ")" = 1 ]'
+
+echo "Codex question cards while the turn is running"
+SAVED_S=$S
+S=01a2a8e5-debd-7263-8042-21a067d55f9c
+QUESTION_SESSION=$S
+# The running forwarder inherited CODEX_HOME before the first hook.
+DAY=$(python3 -c 'import datetime;print(datetime.datetime.fromtimestamp(int("01a2a8e5debd",16)/1000).strftime("%Y/%m/%d"))')
+mkdir -p "$CODEX_HOME/sessions/$DAY"
+JOURNAL="$CODEX_HOME/sessions/$DAY/rollout-test-$S.jsonl"
+record() {
+  python3 - "$1" >> "$JOURNAL" <<'PY'
+import datetime, json, sys
+def add(what, **payload):
+    t = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    print(json.dumps(dict(timestamp=t, type=what, payload=payload), separators=(",", ":")))
+def event(t, **args):
+    add("event_msg", type=t, **args)
+case = sys.argv[1]
+if case in ("default", "plan"):
+    event("task_started", turn_id="turn-1", collaboration_mode_kind=case)
+    add("turn_context", turn_id="turn-1", approvals_reviewer="auto_review")
+elif case in ("ask", "invoke", "items"):
+    add("response_item", type="function_call", name="request_user_input_async", call_id="test-private-id",
+        arguments=json.dumps({"questions":[{},{}]}))
+if case == "items":
+    event("item_completed", item=dict(type="AgentMessage", delivery="async", phase="final_answer",
+          content=[{"type":"Text","text":"private-card"}], questions=[{"title":"private-card"}]))
+elif case == "item-reply":
+    replies = [dict(questionItemId=json.dumps(["request_user_input_async","test-private-id",i],separators=(",",":")),
+                    answer="private-reply") for i in range(2)]
+    body = "<send_user_message_question_reply>\n"+json.dumps(replies)+"\n</send_user_message_question_reply>"
+    add("response_item", type="message", role="user", content=[dict(type="input_text", text=body)])
+    event("item_completed", item=dict(type="UserMessage",content=[dict(type="Text", text=body)]))
+elif case in ("ask", "card"):
+    event("agent_message", delivery="async", phase="final_answer", questions=[{"title":"private-card"}])
+elif case in ("0","1"):
+    key = json.dumps(["request_user_input_async","test-private-id",int(case)], separators=(",", ":"))
+    reply = dict(questionItemId=key, answer="private-reply" if case == "0" else "")
+    event("user_message", message="<send_user_message_question_reply>\n"+json.dumps([reply])+"\n</send_user_message_question_reply>")
+elif case == "progress":
+    event("agent_message", phase="final_answer", delivery="async", message="private-update")
+elif case == "final":
+    event("agent_message", phase="final_answer", message="private-result")
+PY
+}
+record default
+cx UserPromptSubmit; expect_sent orange "new remote turn"
+cx PermissionRequest Bash
+N=$(posts)
+eventually "automatic review under older hooks" '[ "$(posts)" -gt "$N" ] && [ "$(sent "$S")" = orange ]'
+cx PostToolUse Bash
+record invoke
+cx PreToolUse request_user_input_async
+cx PostToolUse request_user_input_async
+N=$(posts)
+eventually "no false alert before a card arrives" '[ "$(posts)" -gt "$N" ] && [ "$(sent "$S")" = orange ]'
+record card
+expect_sent red "Question card arriving after PostToolUse"
+record progress
+record 0
+cx PreToolUse Bash
+cx PostToolUse Bash
+N=$(posts)
+eventually "tool progress and a partial reply keep red" '[ "$(posts)" -gt "$N" ] && [ "$(sent "$S")" = red ]'
+record 1
+expect_sent orange "last reply without a hook clears red"
+cx PreToolUse request_user_input
+expect_sent red "a blocking question still wins"
+cx PostToolUse request_user_input
+expect_sent orange "blocking question answered"
+cx Stop; expect_sent green "answered turn finishes under older hooks"
+record default
+cx UserPromptSubmit
+record ask
+cx PreToolUse request_user_input_async
+cx PostToolUse request_user_input_async
+expect_sent red "another turn can ask again"
+record final
+cx Stop; expect_sent green "ordinary final supersedes the earlier card"
+record default
+cx UserPromptSubmit
+record items
+cx PreToolUse request_user_input_async
+cx PostToolUse request_user_input_async
+expect_sent red "completed AgentMessage item with a Question card"
+record item-reply
+expect_sent orange "input_text and UserMessage identify the same reply"
+cx Stop; expect_sent green "answered card in the thread item format"
+record plan
+cx UserPromptSubmit
+record ask
+cx PreToolUse request_user_input_async
+cx PostToolUse request_user_input_async
+record final
+cx Stop
+N=$(posts)
+eventually "plan can still need an answer after Stop" '[ "$(posts)" -gt "$N" ] && [ "$(sent "$S")" = red ]'
+check "no question, answer, ID, cursor or path forwarded" '! grep -Eq "private-|rollout|approvals_reviewer|auto_review|request_user_input|offset|questions" "$W"/posts/[0-9]*'
+cx SessionEnd; expect_sent none "remote question session ended"
+S=$SAVED_S
 
 echo "heartbeat and housekeeping"
 N=$(posts)
@@ -164,12 +271,34 @@ DEAD=$!
 wait "$DEAD"
 printf 'orange\n' > "$SEMAPHORE_STATE_DIR/019f-dead"
 printf 'pid=%s\ncwd=/home/me/old\nagent=codex\n' "$DEAD" > "$SEMAPHORE_STATE_DIR/019f-dead.meta"
-eventually "a session whose process died loses its files" '[ ! -e "$SEMAPHORE_STATE_DIR/019f-dead" ] && [ ! -e "$SEMAPHORE_STATE_DIR/019f-dead.meta" ]'
+echo turn-1 > "$SEMAPHORE_STATE_DIR/019f-dead.review"
+eventually "a session whose process died loses its files" '[ ! -e "$SEMAPHORE_STATE_DIR/019f-dead" ] && [ ! -e "$SEMAPHORE_STATE_DIR/019f-dead.meta" ] && [ ! -e "$SEMAPHORE_STATE_DIR/019f-dead.review" ]'
 check "and is not reported" '[ "$(sent 019f-dead)" = none ]'
 
 echo "the last session ends"
 cx SessionEnd "" '"reason":"other"';                            expect_sent none   "session ended"
 eventually "the forwarder exits" '! alive "$FPID" && [ ! -e "$LOCK" ]'
+
+echo "fresh start after the last session closes"
+# A manual handoff alone lasts only until the last session closes. The
+# installed hook must also start a copy with the question helper next time.
+# Use the normal 15s heartbeat so a reply must trigger a faster check.
+S=$QUESTION_SESSION
+export SEMAPHORE_BEAT=15
+record default
+cx UserPromptSubmit; expect_sent orange "new turn under a fresh forwarder"
+NEW=$(forwarder)
+check "the new turn started another forwarder" '[ "$NEW" != "$FPID" ] && alive "$NEW"'
+record items
+cx PreToolUse request_user_input_async
+cx PostToolUse request_user_input_async
+expect_sent red "a Question card after a full shutdown"
+record item-reply
+expect_sent orange "a reply without a new hook clears before the next heartbeat"
+cx Stop; expect_sent green "finished after a full shutdown"
+cx SessionEnd; expect_sent none "last session closes again"
+eventually "the replacement exits cleanly" '! alive "$NEW" && [ ! -e "$LOCK" ]'
+S=$SAVED_S
 
 echo "no tray answers"
 : > "$W/count"
