@@ -269,6 +269,38 @@ func TestCodexThreadWithoutAKnownWindowGetsNoLink(t *testing.T) {
 	}
 }
 
+func writeHelper(t *testing.T, window string, pid int, workspace string) {
+	t.Helper()
+	writeFile(t, filepath.Join(window, "exthost", tabExtension, "window.json"),
+		`{"pid":`+strconv.Itoa(pid)+`,"workspace":"`+workspace+`"}`)
+}
+
+func TestCodexEditorTabOnlyInItsOwnLiveHost(t *testing.T) {
+	host := os.Getpid()
+	dir := filepath.Join(t.TempDir(), "logs", "20261228T100000", "window3")
+	// Use this test's real PID for the liveness check only. In a container
+	// it can be PID 1, which can't stand in for an editor's parent process.
+	for _, tc := range []struct {
+		name, workspace, handler string
+		pid                      int
+	}{
+		{"with a workspace", "11111111111111111111111111111111", tabExtension, host},
+		{"without a workspace or open tabs", "", tabExtension, host},
+		{"previous host", "", codexExtension, host + 1},
+		{"broken manifest", `"`, codexExtension, host},
+	} {
+		writeHelper(t, dir, tc.pid, tc.workspace)
+		got := codexLink("vscode", thread, 3, dir, host)
+		want := "vscode://" + tc.handler + "/local/" + thread + "?windowId=3"
+		if got != want {
+			t.Errorf("%s: got %+v, want %s", tc.name, got, want)
+		}
+	}
+	if codexLink("vscode", thread, 0, dir, host) != "" || codexLink("vscode", "bad", 3, dir, host) != "" {
+		t.Fatal("invalid window or thread got a link")
+	}
+}
+
 // The Codex CLI in VS Code's terminal: its shell's parent, the terminal's
 // pty host, lives in the editor's bundle too, and its window is known. The
 // panel there would load the CLI's thread a second time, so no link.
@@ -347,6 +379,18 @@ func TestRemoteCodexChatOpensInItsWindow(t *testing.T) {
 	}
 	if s := got.String(); s != "Visual Studio Code, window 11" {
 		t.Errorf("String() = %q", s)
+	}
+	logs := filepath.Join(cfg, "Code", "logs", "20261218T111531")
+	writeHelper(t, filepath.Join(logs, "window10"), os.Getpid(), "")
+	writeHelper(t, filepath.Join(logs, "window11"), 0, "")
+	if got := resolve(s, p, cfg); got.url != want {
+		t.Fatalf("used a stale manifest or another window: %+v", got)
+	}
+	writeHelper(t, filepath.Join(logs, "window11"), os.Getpid(), "")
+	got = resolve(s, p, cfg)
+	if got.url != "vscode://"+tabExtension+"/local/"+thread+"?windowId=11" ||
+		got.String() != "Visual Studio Code, window 11, Codex editor tab" {
+		t.Fatalf("remote editor tab = %+v", got)
 	}
 }
 

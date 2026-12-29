@@ -13,11 +13,12 @@ package main
 //     window's log folder (<user data>/logs/<run>/window<N>/exthost/) open,
 //     or, where open files cannot be listed, from the renderer log line that
 //     recorded the extension host's pid.
-//   - Codex in VS Code and its forks. The Codex extension handles
-//     <scheme>://openai.chatgpt/<route> by showing that route in its panel,
-//     and /local/<thread id> is a thread's chat. Each window's extension host
-//     starts its own codex app server, and the hooks of every thread in that
-//     window run under it, so the app server's parent tells the window. The
+//   - Codex in VS Code and its forks. The Codex extension's link always opens
+//     the sidebar. Our optional VS Code extension selects an existing
+//     editor tab or opens the thread in a pinned editor.
+//     Each window's extension host starts its own codex app server. All
+//     threads in that window run their hooks under it, so the app
+//     server's parent identifies the window. The
 //     same rule as for Claude Code holds: no window id, no link, because
 //     another window would load the thread as a second copy.
 //   - Terminal and iTerm2 on macOS: the tab whose tty runs the session.
@@ -50,6 +51,7 @@ import (
 const (
 	claudeExtension = "anthropic.claude-code"
 	codexExtension  = "openai.chatgpt"
+	tabExtension    = "taulantsela.vibe-semaphore-tabs"
 )
 
 // target is where a session lives and how to bring it forward.
@@ -67,6 +69,8 @@ func (t target) String() string {
 	switch {
 	case t.url != "" && t.front:
 		return fmt.Sprintf("%s, window %d, to the front", name, t.window)
+	case strings.Contains(t.url, "://"+tabExtension+"/"):
+		return fmt.Sprintf("%s, window %d, Codex editor tab", name, t.window)
 	case t.url != "":
 		return fmt.Sprintf("%s, window %d", name, t.window)
 	case t.tty != "":
@@ -144,8 +148,7 @@ func resolve(s session, p procs, userConfig string) target {
 			t := target{app: ed.app}
 			if n, dir := windowOf(chain[0].pid, ed, p, userConfig); n > 0 {
 				t.window, t.logs = n, dir
-				t.url = fmt.Sprintf("%s://%s/local/%s?windowId=%d",
-					ed.scheme, codexExtension, url.PathEscape(s.id), n)
+				t.url = codexLink(ed.scheme, s.id, n, dir, chain[0].pid)
 			}
 			return t
 		}
@@ -288,6 +291,37 @@ func windowLogging(logs string, needle []byte) (int, string) {
 // carry: Claude Code's and Codex's are UUIDs.
 var threadIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
+// A local Codex server and the helper share an extension host.
+// For Remote SSH only the window is shared, so hostPID is unknown.
+type editorWindow struct {
+	PID       int    `json:"pid"`
+	Workspace string `json:"workspace"`
+}
+
+func tabHelper(logs string, hostPID int) (editorWindow, bool) {
+	if logs == "" {
+		return editorWindow{}, false
+	}
+	var w editorWindow
+	raw, err := os.ReadFile(filepath.Join(logs, "exthost", tabExtension, "window.json"))
+	if err != nil || json.Unmarshal(raw, &w) != nil ||
+		(hostPID != 0 && w.PID != hostPID) || !pidAlive(w.PID) {
+		return editorWindow{}, false
+	}
+	return w, true
+}
+
+func codexLink(scheme, id string, window int, logs string, hostPID int) string {
+	if window <= 0 || !threadIDRe.MatchString(id) {
+		return ""
+	}
+	extension := codexExtension
+	if _, ok := tabHelper(logs, hostPID); ok {
+		extension = tabExtension
+	}
+	return fmt.Sprintf("%s://%s/local/%s?windowId=%d", scheme, extension, id, window)
+}
+
 // resolveRemote works out where a session on another machine shows: in the
 // window of an editor here that is connected to that machine (see the top of
 // this file). What the report says is only trusted as far as remote.go
@@ -303,14 +337,14 @@ func resolveRemote(s session, p procs, userConfig string) target {
 	if conn == "" || s.via == "" || p.exes == nil || userConfig == "" {
 		return target{}
 	}
-	ed, n := remoteWindow(conn, p.exes(), userConfig)
+	ed, n, dir := remoteWindow(conn, p.exes(), userConfig)
 	if n == 0 {
 		return target{}
 	}
-	t := target{app: ed.app, window: n}
+	t := target{app: ed.app, window: n, logs: dir}
 	switch {
 	case s.via == viaPanel && s.agent == agentCodex && threadIDRe.MatchString(s.id):
-		t.url = fmt.Sprintf("%s://%s/local/%s?windowId=%d", ed.scheme, codexExtension, s.id, n)
+		t.url = codexLink(ed.scheme, s.id, n, dir, 0)
 	case s.via == viaPanel && s.agent == "" && threadIDRe.MatchString(s.id):
 		t.url = fmt.Sprintf("%s://%s/open?session=%s&windowId=%d", ed.scheme, claudeExtension, s.id, n)
 	default:
@@ -328,10 +362,11 @@ func resolveRemote(s session, p procs, userConfig string) target {
 // whose renderer logged the connection conn (it names its extension host's
 // socket "renderer-ExtensionHost-<connection id>"). Anything but exactly one
 // window is no answer.
-func remoteWindow(conn string, exes []string, userConfig string) (editor, int) {
+func remoteWindow(conn string, exes []string, userConfig string) (editor, int, string) {
 	needle := []byte("renderer-ExtensionHost-" + conn)
 	var found editor
 	foundN := 0
+	var foundDir string
 	tried := map[string]bool{}  // app bundles and folders already looked at
 	logged := map[string]bool{} // user data folders already searched
 	for _, exe := range exes {
@@ -348,14 +383,14 @@ func remoteWindow(conn string, exes []string, userConfig string) (editor, int) {
 			continue
 		}
 		logged[ed.name] = true
-		if n, _ := windowLogging(filepath.Join(userConfig, ed.name, "logs"), needle); n > 0 {
+		if n, dir := windowLogging(filepath.Join(userConfig, ed.name, "logs"), needle); n > 0 {
 			if foundN != 0 {
-				return editor{}, 0
+				return editor{}, 0, ""
 			}
-			found, foundN = ed, n
+			found, foundN, foundDir = ed, n, dir
 		}
 	}
-	return found, foundN
+	return found, foundN, foundDir
 }
 
 // goTo brings session s forward. It shells out, so it runs off the tray's
