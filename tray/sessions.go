@@ -57,11 +57,12 @@ const (
 var priority = map[string]int{stRed: 0, stGreen: 1, stOrange: 2, stIdle: 3}
 
 type hookFile struct {
-	state string
-	mtime time.Time
-	pid   int
-	cwd   string
-	agent string
+	state           string
+	mtime           time.Time
+	pid             int
+	cwd             string
+	agent           string
+	reviewerChecked bool
 }
 
 // agentCodex marks a Codex session. Claude Code's sessions say "claude", or
@@ -157,6 +158,8 @@ func readHooks(dir string) map[string]hookFile {
 				if v == agentCodex {
 					h.agent = v
 				}
+			case "reviewer_checked":
+				h.reviewerChecked = v == "1"
 			}
 		}
 		out[id] = h

@@ -104,7 +104,8 @@ func listenAddr() string {
 
 // tracker holds the tray's view of the world between refreshes.
 type tracker struct {
-	acked    map[string]time.Time // session id → when you marked it seen
+	acked    map[string]time.Time   // session id → when you marked it seen
+	reviews  map[string]reviewCheck // Codex approvals and questions
 	titles   titleCache
 	sessions []session
 	state    string
@@ -119,6 +120,7 @@ var updateFile = latestFile()
 
 func (t *tracker) refresh(now time.Time) {
 	hooks := readHooks(stateDir)
+	t.checkReviews(hooks, stateDir)
 	live, dead := readRegistry(registryDir, pidAlive)
 	var remote []session
 	if t.remote != nil {
@@ -127,7 +129,7 @@ func (t *tracker) refresh(now time.Time) {
 	ss, gone := buildSessions(hooks, live, dead, remote, pidAlive, t.acked, now)
 	t.titles.label(ss, now)
 	for _, id := range gone {
-		for _, suffix := range []string{"", ".pending", ".meta", ".asked"} {
+		for _, suffix := range []string{"", ".pending", ".meta", ".asked", ".review"} {
 			_ = os.Remove(filepath.Join(stateDir, id+suffix))
 		}
 		delete(t.acked, id)
