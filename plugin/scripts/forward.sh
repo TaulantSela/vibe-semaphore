@@ -106,8 +106,11 @@ take_lock() {
     fi
     clear_stale_lock || return 1
   done
-  # The version first: state.sh reads it once the pid is there.
-  [ -z "$VERSION" ] || printf '%s\n' "$VERSION" > "$LOCK/version"
+  # Ubuntu 26.04's mkdir can report success to both racing processes.
+  # Reserve the empty pid file exclusively before touching the version
+  # or the pipe. state.sh only uses the version once it sees a real pid.
+  (set -C; : > "$LOCK/pid") 2>/dev/null || return 1
+  [ -z "$VERSION" ] || printf '%s\n' "$VERSION" > "$LOCK/version" || return 1
   printf '%s\n' "$$" > "$LOCK/pid"
 }
 

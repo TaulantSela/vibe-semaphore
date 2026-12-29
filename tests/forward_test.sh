@@ -402,6 +402,22 @@ X=$!
 eventually "a forwarder sent to replace one that holds no lock leaves" '! alive "$X"'
 check "and the running one stays" '[ "$(forwarder)" = "$FPID" ] && alive "$FPID"'
 
+# On Ubuntu 26.04 two racing mkdir calls can both return success. Simulate
+# the second returning after the first has already published its pid.
+mkdir "$W/racy"
+cat > "$W/racy/mkdir" <<'MKDIR'
+#!/bin/bash
+if [ "$1" = "$SEMAPHORE_STATE_DIR/.forward" ] && [ -d "$1" ]; then exit 0; fi
+exec /bin/mkdir "$@"
+MKDIR
+chmod +x "$W/racy/mkdir"
+PATH="$W/racy:$PATH" bash plugin/scripts/forward.sh "$VER" &
+X=$!
+eventually "a second successful mkdir cannot start a second reporter" '! alive "$X"'
+check "the first reporter keeps its pid, version and pipe" \
+  '[ "$(forwarder)" = "$FPID" ] && [ "$(version)" = 0.10.1 ] && [ -p "$LOCK/poke" ]'
+if alive "$X"; then kill "$X"; wait "$X"; fi
+
 kill "$FPID" 2>/dev/null
 quietly '[ ! -e "$LOCK" ]'
 
