@@ -402,9 +402,61 @@ X=$!
 eventually "a forwarder sent to replace one that holds no lock leaves" '! alive "$X"'
 check "and the running one stays" '[ "$(forwarder)" = "$FPID" ] && alive "$FPID"'
 
-# An old forwarder that does not stop on TERM, as one in a long sleep.
+# On Ubuntu 26.04 two racing mkdir calls can both return success. Simulate
+# the second returning after the first has already published its pid.
+mkdir "$W/racy"
+cat > "$W/racy/mkdir" <<'MKDIR'
+#!/bin/bash
+if [ "$1" = "$SEMAPHORE_STATE_DIR/.forward" ] && [ -d "$1" ]; then exit 0; fi
+exec /bin/mkdir "$@"
+MKDIR
+chmod +x "$W/racy/mkdir"
+PATH="$W/racy:$PATH" bash plugin/scripts/forward.sh "$VER" &
+X=$!
+eventually "a second successful mkdir cannot start a second reporter" '! alive "$X"'
+check "the first reporter keeps its pid, version and pipe" \
+  '[ "$(forwarder)" = "$FPID" ] && [ "$(version)" = 0.10.1 ] && [ -p "$LOCK/poke" ]'
+if alive "$X"; then kill "$X"; wait "$X"; fi
+
 kill "$FPID" 2>/dev/null
 quietly '[ ! -e "$LOCK" ]'
+
+# Pause the first replacement just before it would delete a dead lock.
+# A second replacement used to start here and then lose its new lock to
+# the first one, leaving two processes reporting the same sessions.
+mkdir "$W/slow" "$LOCK"
+echo "$DEAD" > "$LOCK/pid"
+cat > "$W/slow/rm" <<'SLOW'
+#!/bin/bash
+if [ "$1" = -rf ] && [ "$2" = "$SEMAPHORE_STATE_DIR/.forward" ]; then
+  : > "$SEMAPHORE_STATE_DIR/.paused"
+  for i in {1..100}; do [ -f "$SEMAPHORE_STATE_DIR/.go" ] && break; sleep 0.1; done
+fi
+exec /bin/rm "$@"
+SLOW
+chmod +x "$W/slow/rm"
+PATH="$W/slow:$PATH" bash plugin/scripts/forward.sh "$VER" &
+A=$!
+eventually "first replacement is clearing the dead lock" '[ -e "$SEMAPHORE_STATE_DIR/.paused" ]'
+bash plugin/scripts/forward.sh "$VER" &
+B=$!
+quietly '! alive "$B" || [ "$(forwarder)" = "$B" ]'
+: > "$SEMAPHORE_STATE_DIR/.go"
+eventually "only the process that claimed the dead lock starts" \
+  '[ "$(forwarder)" = "$A" ] && alive "$A" && ! alive "$B"'
+kill "$A" "$B" 2>/dev/null
+wait "$A" "$B" 2>/dev/null
+eventually "the replacement releases the lock" '[ ! -e "$LOCK" ]'
+
+# A crash before writing the pid (or during cleanup) must be recoverable.
+mkdir "$LOCK"
+touch -t 200001010000 "$LOCK"
+cx PreToolUse Read
+eventually "a stale lock without a pid is reclaimed" 'alive "$(forwarder)"'
+kill "$(forwarder)" 2>/dev/null
+quietly '[ ! -e "$LOCK" ]'
+
+# An old forwarder that does not stop on TERM, as one in a long sleep.
 rm -f "$W/stuck.pid"
 detach bash -c 'trap "" TERM; echo $$ > "$0"; exec sleep 60' "$W/stuck.pid"
 quietly '[ -s "$W/stuck.pid" ]'
