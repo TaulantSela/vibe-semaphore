@@ -1,4 +1,5 @@
 dist/
+vscode/*.vsix
 tray/vibe-semaphore
 tray/vibe-semaphore.exe
 tray/claude-semaphore
