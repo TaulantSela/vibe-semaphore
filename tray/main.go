@@ -34,6 +34,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/systray"
@@ -104,6 +105,7 @@ func listenAddr() string {
 // tracker holds the tray's view of the world between refreshes.
 type tracker struct {
 	acked    map[string]time.Time // session id → when you marked it seen
+	titles   titleCache
 	sessions []session
 	state    string
 	count    int
@@ -123,6 +125,7 @@ func (t *tracker) refresh(now time.Time) {
 		remote = t.remote(now)
 	}
 	ss, gone := buildSessions(hooks, live, dead, remote, pidAlive, t.acked, now)
+	t.titles.label(ss, now)
 	for _, id := range gone {
 		for _, suffix := range []string{"", ".pending", ".meta", ".asked"} {
 			_ = os.Remove(filepath.Join(stateDir, id+suffix))
@@ -242,6 +245,18 @@ func openSession(prefix string) int {
 	return 0
 }
 
+// A row may change while a click waits for the event loop. Capture the
+// displayed thread at the click, never look up the row number afterwards.
+type sessionSlot struct{ atomic.Pointer[session] }
+
+func (slot *sessionSlot) forward(ch <-chan struct{}, clicks chan<- string) {
+	for range ch {
+		if s := slot.Load(); s != nil {
+			clicks <- s.id
+		}
+	}
+}
+
 func onReady(remote *remoteStore) {
 	buildFrames()
 
@@ -269,17 +284,15 @@ func onReady(remote *remoteStore) {
 	resetItem := systray.AddMenuItem("Reset to idle", "Clear the plugin's state files")
 	quitItem := systray.AddMenuItem("Quit", "")
 
-	clicks := make(chan int)
+	clicks := make(chan string, maxSlots)
+	rows := make([]sessionSlot, maxSlots)
 	for i, it := range slots {
-		go func(i int, ch chan struct{}) {
-			for range ch {
-				clicks <- i
-			}
-		}(i, it.ClickedCh)
+		go rows[i].forward(it.ClickedCh, clicks)
 	}
 
 	t := &tracker{
 		acked:  map[string]time.Time{},
+		titles: titleCache{done: make(chan chatTitles, 1)},
 		remote: func(now time.Time) []session { return remoteSessions(remote.live(now), now) },
 	}
 	shown := "" // state currently painted
@@ -310,7 +323,6 @@ func onReady(remote *remoteStore) {
 	seenEnabled := true
 	title, tooltip := " ", ""
 	painted := ""
-	slotIDs := make([]string, maxSlots)
 
 	animating := func() bool {
 		return t.state == stRed || (t.state == stOrange && t.breathe)
@@ -347,16 +359,17 @@ func onReady(remote *remoteStore) {
 			}
 		}
 		for i, it := range slots {
-			slotIDs[i] = ""
 			switch {
 			case i < len(t.sessions) && (i < maxSlots-1 || len(t.sessions) == maxSlots):
 				setText(it, sessionLine(t.sessions[i], now))
-				slotIDs[i] = t.sessions[i].id
+				rows[i].Store(&t.sessions[i])
 				setVisible(it, true)
 			case i == maxSlots-1 && len(t.sessions) > maxSlots:
+				rows[i].Store(nil)
 				setText(it, fmt.Sprintf("…and %d more", len(t.sessions)-(maxSlots-1)))
 				setVisible(it, true)
 			default:
+				rows[i].Store(nil)
 				setVisible(it, false)
 			}
 		}
@@ -466,6 +479,9 @@ func onReady(remote *remoteStore) {
 				settle.Reset(debounce)
 			case <-remote.changed:
 				settle.Reset(debounce)
+			case names := <-t.titles.done:
+				t.titles.names, t.titles.loading = names, false
+				update()
 			case <-errs:
 			case <-settle.C:
 				update()
@@ -481,11 +497,9 @@ func onReady(remote *remoteStore) {
 			case <-animC:
 				frame++
 				draw()
-			case i := <-clicks:
-				if id := slotIDs[i]; id != "" {
-					if s, ok := t.byID(id); ok {
-						go goTo(s) // shells out; keep the loop free
-					}
+			case id := <-clicks:
+				if s, ok := t.byID(id); ok {
+					go goTo(s)                 // shells out; keep the loop free
 					t.markSeen(time.Now(), id) // you are going to look at it
 					update()
 				}
